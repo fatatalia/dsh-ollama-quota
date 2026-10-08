@@ -17,6 +17,7 @@ export const name = "dsh-ollama-quota";
 export const inject = ["connection", "webServer"];
 
 const USAGE_URL = "https://ollama.com/api/usage";
+const SETTINGS_URL = "https://ollama.com/settings";
 const CACHE_TTL_MS = 5 * 60 * 1000; // 缓存 5 分钟
 const REFRESH_COOLDOWN_MS = 30 * 1000; // 会话事件节流 30 秒
 const HISTORY_MAX_SAMPLES = 20000; // 历史采样上限（约 2MB JSON），超出截掉最老一半
@@ -160,26 +161,130 @@ function toPct(value) {
   return Math.round(n * 1000) / 10;
 }
 
-/** 请求 ollama.com usage API。 */
-async function fetchQuota(apiKey) {
+/**
+ * 读登录 cookie：环境变量优先，其次 DSH_HOME/.credentials.yaml。
+ * ⚠️ 值里含 "; "（形如 `aid=…; __Secure-session=…`），正则必须吃到行尾，
+ *    不能用 `[^\s]+` —— 那会在第一个空格处截断，只剩前半段。
+ */
+function loadCookie() {
+  if (process.env.OLLAMA_COOKIE) return process.env.OLLAMA_COOKIE;
+  try {
+    const credsPath = join(dataDir(), ".credentials.yaml");
+    const text = readFileSync(credsPath, "utf8");
+    const m = text.match(/^\s*OLLAMA_COOKIE:\s*["']?(.+?)["']?\s*$/m);
+    if (m) return m[1];
+  } catch {
+    /* 文件不存在或不可读：返回 null，由调用方告警 */
+  }
+  return null;
+}
+
+/**
+ * 从 ollama.com/settings 页面读配额。
+ *
+ * 2026-10-07 起 /api/usage 下线了百分比字段，**网页端是唯一还能拿到真实百分比的通道**
+ * （需登录 cookie）。页面是纯 SSR HTML，数据直接写在标签里，**无需执行 JS**：
+ *
+ *   <span class="text-sm "> 2.2% used </span>
+ *   <div ... aria-label="Session usage 2.2% used" style="width: 2.2%;">
+ *     <button data-usage-segment data-model="deepseek-v4.1-flash" data-requests="93">
+ *   <div ... data-time="2026-10-08T14:00:00Z"> Resets in 23 minutes.
+ *
+ * 返回 null = cookie 已失效：**跳登录页时 HTTP 仍是 200**，所以判据只能是
+ * "页面里读不到 % used"，不能只看状态码。
+ */
+async function fetchFromPage(cookie) {
+  const res = await fetch(SETTINGS_URL, {
+    headers: {
+      Cookie: cookie,
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Safari/537.36",
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`ollama settings HTTP ${res.status}`);
+  const html = await res.text();
+
+  const pctOf = (label) => {
+    const m = html.match(new RegExp(`${label}\\s+usage\\s+([0-9.]+)%\\s+used`, "i"));
+    return m ? Number(m[1]) : null;
+  };
+  const sessionPct = pctOf("Session");
+  const weeklyPct = pctOf("Weekly");
+  if (sessionPct === null && weeklyPct === null) return null; // cookie 失效或页面改版
+
+  // 两个用量块的切片：页面上「会话」在前、「每周」在后。
+  const cut = html.search(/Weekly\s+usage/i);
+  const sessionHtml = cut > 0 ? html.slice(0, cut) : html;
+  const weeklyHtml = cut > 0 ? html.slice(cut) : "";
+
+  /** 各模型请求数汇总（页面 data-usage-segment 的 data-requests）。 */
+  const reqsOf = (chunk) => {
+    let total = 0;
+    let found = false;
+    for (const m of chunk.matchAll(/data-model="[^"]*"\s+data-requests="(\d+)"/g)) {
+      total += Number(m[1]);
+      found = true;
+    }
+    return found ? total : null;
+  };
+
+  /** 页面给出的下次重置时刻（权威值，比自己算锚点可靠）。 */
+  const resetOf = (chunk) => {
+    const m = chunk.match(/data-time="([^"]+)"\s*>\s*Resets in/i);
+    return m ? m[1] : null;
+  };
+
+  return {
+    sessionPct,
+    weeklyPct,
+    sessionReqs: reqsOf(sessionHtml),
+    weeklyReqs: reqsOf(weeklyHtml),
+    sessionResetAt: resetOf(sessionHtml),
+    weeklyResetAt: resetOf(weeklyHtml),
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/** 回落通道：/api/usage 只剩请求计数，百分比如实记 null，不假装有值。 */
+async function fetchFromApi(apiKey) {
   const res = await fetch(USAGE_URL, {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) throw new Error(`ollama usage API HTTP ${res.status}`);
   const data = await res.json();
-  const limits = data?.limits || {};
-  const session = limits.session || {};
-  const weekly = limits.weekly || {};
-  // 请求数：models 数组各模型 request_count 汇总（按模型计数）
-  const sumReqs = (m) => (Array.isArray(m?.models) ? m.models.reduce((acc, x) => acc + (x.request_count || 0), 0) : null);
+  const totals = data?.totals || {};
   return {
-    sessionPct: toPct(session.usage),
-    weeklyPct: toPct(weekly.usage),
-    sessionReqs: sumReqs(session),
-    weeklyReqs: sumReqs(weekly),
+    sessionPct: null, // 官方已下线
+    weeklyPct: null,
+    sessionReqs: null,
+    weeklyReqs: Number.isFinite(totals.request_count) ? totals.request_count : null,
     fetchedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * 取配额：**页面（cookie）优先**，失败回落 API（只有请求计数，属降级态）。
+ * 页面通道能拿到真实百分比 + 页面权威的重置时间。
+ */
+async function fetchQuota(apiKey, cookie) {
+  if (cookie) {
+    try {
+      const page = await fetchFromPage(cookie);
+      if (page) return page;
+      throw new Error("cookie 可能已失效（页面里读不到用量百分比）");
+    } catch (e) {
+      if (!apiKey) throw e; // 没有回落通道，如实抛错
+      const api = await fetchFromApi(apiKey);
+      return {
+        ...api,
+        degraded: `页面通道失败：${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+  }
+  if (apiKey) return await fetchFromApi(apiKey);
+  throw new Error("既没有 OLLAMA_COOKIE 也没有 OLLAMA_API_KEY");
 }
 
 /**
@@ -217,8 +322,11 @@ export function apply(ctx) {
   };
 
   const apiKey = loadApiKey();
-  if (!apiKey) {
-    log.warn("OLLAMA_API_KEY 未找到（环境变量或 ~/.dsh/.credentials.yaml），配额展示将不可用");
+  const cookie = loadCookie();
+  if (!cookie && !apiKey) {
+    log.warn("OLLAMA_COOKIE 与 OLLAMA_API_KEY 都没有（环境变量或 ~/.dsh/.credentials.yaml），配额展示将不可用");
+  } else if (!cookie) {
+    log.warn("OLLAMA_COOKIE 未找到 —— 只能走 /api/usage 计数通道，拿不到百分比");
   }
 
   let cache = null; // { data, at }
@@ -231,7 +339,7 @@ export function apply(ctx) {
    * @returns 最新数据（失败时返回旧缓存或 null）。
    */
   async function refresh(force) {
-    if (!apiKey) return cache?.data ?? null;
+    if (!cookie && !apiKey) return cache?.data ?? null;
     const now = Date.now();
     if (!force && cache && now - cache.at < CACHE_TTL_MS) return cache.data;
     if (now - lastRefreshAt < REFRESH_COOLDOWN_MS) return cache?.data ?? null;
@@ -239,9 +347,12 @@ export function apply(ctx) {
     lastRefreshAt = now;
     refreshing = (async () => {
       try {
-        const data = await fetchQuota(apiKey);
+        const data = await fetchQuota(apiKey, cookie);
         cache = { data, at: Date.now() };
-        log.info(`配额已刷新：会话 ${data.sessionPct}% / 每周 ${data.weeklyPct}%`);
+        log.info(
+          `配额已刷新：会话 ${data.sessionPct ?? "-"}% / 每周 ${data.weeklyPct ?? "-"}%` +
+            (data.degraded ? `  ⚠️ ${data.degraded}` : ""),
+        );
         recordSample(data); // 真实查询成功 → 落盘快照
         return data;
       } catch (e) {
@@ -263,8 +374,24 @@ export function apply(ctx) {
         case "quota": {
           const value = await refresh(payload?.force === true);
           if (!value) return { ok: true, value: null };
-          // 用量走缓存，重置时间每次 RPC 实时计算（不缓存，避免过期）。
-          return { ok: true, value: { ...value, ...resetInfo() } };
+          // 重置时间：**页面给的权威值优先**，拿不到才退回本地锚点自算。
+          // （2026-10-08 发现原锚点假设有误：页面给出的会话重置是 14:00 UTC，
+          //   而 50400 % 18000 = 14400 ≠ 0 —— 并不对齐「UTC 整 5 小时」。）
+          const fb = resetInfo();
+          const sessionResetAt = value.sessionResetAt || fb.sessionResetAt;
+          const weeklyResetAt = value.weeklyResetAt || fb.weeklyResetAt;
+          const secsTo = (iso) => Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
+          return {
+            ok: true,
+            value: {
+              ...value,
+              ...fb, // 保留其余字段（含 ResetInSec），避免前端取空
+              sessionResetAt,
+              weeklyResetAt,
+              sessionResetInSec: secsTo(sessionResetAt),
+              weeklyResetInSec: secsTo(weeklyResetAt),
+            },
+          };
         }
         case "history": {
           // 历史趋势：按天聚合（每天最后一条采样），默认近 7 天

@@ -7,14 +7,51 @@
 ```
 侧边栏渲染（sidebar.footer.action 槽位）
   → client 60s 轮询 RPC /dsh-ollama-quota（手工刷新传 {force:true}）
-  → host 读 OLLAMA_API_KEY（env → ~/.dsh/.credentials.yaml）
-  → GET https://ollama.com/api/usage（Bearer 认证）
-  → 返回 { sessionPct, weeklyPct, sessionResetAt, weeklyResetAt }
+  → host 读 OLLAMA_COOKIE（env → ~/.dsh/.credentials.yaml）
+  → GET https://ollama.com/settings（Cookie 认证，纯 SSR HTML，正则解析）
+  → 返回 { sessionPct, weeklyPct, sessionReqs, weeklyReqs, sessionResetAt, weeklyResetAt }
+  ↓ 页面通道失败时回落
+  → 读 OLLAMA_API_KEY → GET https://ollama.com/api/usage（只剩请求计数，百分比为 null）
 ```
 
-- **API key 只在 host 端**，浏览器只拿到计算后的百分比，永不下发密钥
+- **凭据只在 host 端**，浏览器只拿到计算后的百分比，永不下发 cookie / key
 - **缓存**：用量数据 TTL 5 分钟；重置时间每次 RPC 实时计算（不缓存）
 - **会话结束刷新**：监听 `agent/turn-stopping`（任何 agent 轮结束，含心跳/webhook 会话）→ **debounce 30 秒**再查——ollama 服务端用量统计有延迟，立即查会拿到旧数据；30 秒节流兜底 API 频率
+
+## ⚠️ 上游 API 变更（2026-10-07）—— 为什么改走 `/settings`
+
+**Ollama 官方把 `/api/usage` 的百分比字段下线了**：返回体不再有
+`limits.session.usage` / `limits.weekly.usage`（原来的 0–1 比例），只剩 `totals.request_count`
+和按天的 `buckets`。于是本插件原先的 `toPct(session.usage)` 恒为 `null`，
+**侧边栏进度条静默失效**（不报错，只是没值），历史快照的百分比字段也跟着写 null。
+
+**网页端 `/settings` 仍显示真实百分比**，所以数据源改成**页面优先**：
+
+| 通道 | 认证 | 能拿到 |
+| --- | --- | --- |
+| `ollama.com/settings`（首选） | `OLLAMA_COOKIE` | **会话/每周真实百分比** + 各模型请求数 + **页面权威的重置时刻** |
+| `ollama.com/api/usage`（回落） | `OLLAMA_API_KEY` | 仅请求计数（百分比为 null，如实标注降级） |
+
+页面是**纯 SSR HTML**，数据写在标签属性/文本里，**不需要执行 JS**：
+
+```html
+<span class="text-sm "> 2.2% used </span>
+<div ... aria-label="Session usage 2.2% used" style="width: 2.2%;">
+  <button data-usage-segment data-model="deepseek-v4.1-flash" data-requests="93">
+<div ... data-time="2026-10-08T14:00:00Z"> Resets in 23 minutes.
+```
+
+### ⚠️ cookie 失效的判据不能只看状态码
+
+`__Secure-session` 是会话凭据，**失效后 `/settings` 跳登录页，但 HTTP 仍是 200**。
+判据只能是「页面里读不到 `% used`」⇒ `fetchFromPage()` 返回 `null` ⇒
+走回落通道并在日志里标注 `degraded`。**绝不能静默返回空值。**
+
+### ⚠️ cookie 读取：值的正则会截断
+
+`OLLAMA_COOKIE` 形如 `aid=…; __Secure-session=…`（**含 `"; "`**）。
+读凭据的正则**必须吃到行尾**（`["']?(.+?)["']?\s*$`），用 `[^\s]+` 会在第一个空格处断开，
+**只剩前半段**，页面认证失败。
 
 ## 展示内容
 
@@ -39,14 +76,23 @@
 - **history RPC**：`/dsh-ollama-quota` endpoint `history`，参数 `{days}`（1-90，默认 7），返回按北京日期聚合的**每天最后一条采样**（日终值），按日期升序
 - **只落真实值**：心跳 agent 复述的 HEARTBEAT.md 示例值（`每周 25.1%`）不经过本插件，不会污染历史
 
-## 重置时间计算
+## 重置时间
 
-Ollama 官方确认（[GitHub issue #12532](https://github.com/ollama/ollama/issues/12532)）：会话和每周重置**对所有人同时发生**，可精确计算：
+**优先级：页面给的权威值 > 本地锚点自算。**
 
-- **会话**：每 5 小时（18000s）滚动窗口，锚点对齐 Unix epoch（UTC 整 5 小时边界）
-- **每周**：每 7 天（604800s）滚动窗口，锚点 1970-01-05 00:00 UTC（周一）→ **每周一 00:00 UTC（北京时间周一 08:00）重置**
+- **每周**：页面返回 `2026-10-12T00:00:00Z` ＝ **周一 00:00 UTC（北京周一 08:00）**
+  ⇒ 与本地锚点（`1970-01-05 00:00 UTC`，即 `WEEK_ANCHOR_MS = 345600000`）**一致** ✅
+- **会话**：⚠️ **本地锚点假设已被证伪**。页面给出的会话重置是 `2026-10-08T14:00:00Z`，
+  而 `50400 % 18000 = 14400 ≠ 0` —— **并不对齐「UTC 整 5 小时」**。
+  原实现 `18000 - (nowSec % 18000)` 的锚点前提不成立，**倒计时可能有偏差**。
+
+⇒ 现在 `resetInfo()` **只作兜底**：页面能给出 `data-time` 时一律用页面的值，
+并在 RPC 层用它反算 `sessionResetInSec` / `weeklyResetInSec`，保证两组字段一致。
 
 client 端基于 host 返回的 `resetAt` 本地每 30 秒 tick 倒计时，不额外调接口。
+
+**待查**：会话窗口的真实锚点规则（可能是「首次请求起 5 小时」而非 epoch 对齐）。
+页面每次都给权威值，所以不影响展示；但兜底逻辑的注释里留着这个疑点，别当它是对的。
 
 ## 目录
 
