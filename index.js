@@ -172,7 +172,17 @@ function loadCookie() {
     const credsPath = join(dataDir(), ".credentials.yaml");
     const text = readFileSync(credsPath, "utf8");
     const m = text.match(/^\s*OLLAMA_COOKIE:\s*["']?(.+?)["']?\s*$/m);
-    if (m) return m[1];
+    if (m) {
+      const raw = m[1];
+      // ⚠️ 凭据里可能只存了**纯值**（缺 `__Secure-session=` 字段名）——
+      //    服务端按 Cookie 头解析，缺字段名会 303 跳 /signin，
+      //    现象和「cookie 过期」一模一样（2026-11-16 因此误判过一轮）。
+      //    另注：`__Secure-session` 的值本身是 age 格式密文串
+      //    （`YWdlLWVuY3J5cHRpb24…` ⇒ "age-encryption.org/v1"），
+      //    **那是正常形态，不是被额外加密过**，别往解密方向查。
+      if (/^(__Secure-session=|aid=)/.test(raw) || raw.includes("; ")) return raw;
+      return `__Secure-session=${raw}`;
+    }
   } catch {
     /* 文件不存在或不可读：返回 null，由调用方告警 */
   }
