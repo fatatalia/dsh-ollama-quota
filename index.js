@@ -3,7 +3,8 @@
  *
  * 侧边栏 Ollama 云配额进度条的数据通道：
  *  - 读 OLLAMA_API_KEY（环境变量优先，其次 ~/.dsh/.credentials.yaml）
- *  - GET https://ollama.com/api/usage 取会话/每周用量百分比
+ *  - GET https://ollama.com/api/balance 取会话/每周剩余百分比与权威 resets_at
+ *  - GET https://ollama.com/api/usage 仅作 best-effort 请求计数（失败不影响配额）
  *  - RPC 通道 "/dsh-ollama-quota"（endpoint: quota）供 client 端轮询
  *  - 监听 agent/turn-stopping（每轮结束，含心跳/webhook 后台会话）触发刷新，
  *    30 秒节流 + 5 分钟缓存，避免频繁打 ollama.com
@@ -16,8 +17,9 @@ export const name = "dsh-ollama-quota";
 
 export const inject = ["connection", "webServer"];
 
+const BALANCE_URL = "https://ollama.com/api/balance";
 const USAGE_URL = "https://ollama.com/api/usage";
-const SETTINGS_URL = "https://ollama.com/settings";
+const FETCH_TIMEOUT_MS = 15000;
 const CACHE_TTL_MS = 5 * 60 * 1000; // 缓存 5 分钟
 const REFRESH_COOLDOWN_MS = 30 * 1000; // 会话事件节流 30 秒
 const HISTORY_MAX_SAMPLES = 20000; // 历史采样上限（约 2MB JSON），超出截掉最老一半
@@ -48,34 +50,175 @@ function loadHistory() {
   return [];
 }
 
+const QUOTA_STATUSES = new Set([
+  "ok",
+  "timeout",
+  "error",
+  "auth_invalid",
+  "unsupported_plan",
+  "cookie_invalid", // 旧版 cookie 通道遗留样本，仅用于兼容读取/清空
+]);
+const TERMINAL_STATUSES = new Set(["auth_invalid", "unsupported_plan", "cookie_invalid"]);
+
+const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
+
+/** 把可解析的时间值归一为 ISO（UTC，权威值）；非法返回 null。 */
+function resetAtIso(value) {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+/** 底层 fetch 异常归类：TimeoutError/AbortError → timeout，其余 error。 */
+function classifyFetchError(e) {
+  const name = e && typeof e === "object" && typeof e.name === "string" ? e.name : "";
+  const code = e && typeof e === "object" && typeof e.code === "string" ? e.code : "";
+  const msg = e instanceof Error ? e.message : String(e ?? "");
+  if (
+    name === "TimeoutError" ||
+    name === "AbortError" ||
+    /TIME[DS]?OUT|ABORT_ERR/i.test(code) ||
+    /\btime[ds]?\s*out\b|超时/i.test(msg)
+  ) {
+    return "timeout";
+  }
+  return "error";
+}
+
+/** 异常上带分类（quotaStatus）就沿用，否则按底层异常判。 */
+function errorStatus(e) {
+  if (e && typeof e === "object" && QUOTA_STATUSES.has(e.quotaStatus)) return e.quotaStatus;
+  return classifyFetchError(e);
+}
+
 /**
- * 记录一条配额采样（真实 API 查询成功后调用）。
- * 去重：与最后一条采样同日且百分比完全相同 → 跳过（值没变，不刷历史）。
+ * 样本状态归一（旧样本没有 status 的向后兼容）：
+ * 有数字百分比 → ok；空百分比 → cookie_invalid。
+ * usable = 两个百分比都是数字且状态允许持有数值（ok/timeout/error），可作超时保留基线。
+ */
+function normalizeSample(s) {
+  if (!s || typeof s !== "object") return null;
+  const hasSession = isFiniteNumber(s.sessionPct);
+  const hasWeekly = isFiniteNumber(s.weeklyPct);
+  const status = QUOTA_STATUSES.has(s.status)
+    ? s.status
+    : (hasSession || hasWeekly ? "ok" : "cookie_invalid");
+  return {
+    ...s,
+    status,
+    usable: (status === "ok" || status === "timeout" || status === "error") && hasSession && hasWeekly,
+  };
+}
+
+/** 最近一次真正成功（status ok）的时间戳：优先样本携带的 lastOkAt，旧样本退回 t。 */
+function lastOkAtOf(prev) {
+  const p = normalizeSample(prev);
+  if (!p) return null;
+  if (p.status === "ok") {
+    if (isFiniteNumber(p.lastOkAt)) return p.lastOkAt;
+    return isFiniteNumber(p.t) ? p.t : null;
+  }
+  if ((p.status === "timeout" || p.status === "error") && isFiniteNumber(p.lastOkAt)) return p.lastOkAt;
+  return null;
+}
+
+/**
+ * 把一次刷新结果与上一条样本基线合并，统一决定 status / 百分比 / 重置时间 / lastOkAt：
+ *  - ok：两个百分比都是有限数字且两个 resets_at 可解析才算真正成功，lastOkAt = now
+ *  - auth_invalid / unsupported_plan / 旧 cookie_invalid：终止态，清空百分比、重置时间与 lastOkAt
+ *  - timeout / error：上一条基线可用（ok/timeout/error 且两个百分比都是数字）→ 保留两个百分比、
+ *    sessionResetAt / weeklyResetAt 与 lastOkAt；否则全部留空（终止态之后的失败不会复活更早的数字）
+ */
+function reconcileQuota(data, prev, now = Date.now()) {
+  const src = data && typeof data === "object" ? data : {};
+  let status = QUOTA_STATUSES.has(src.status)
+    ? src.status
+    : (isFiniteNumber(src.sessionPct) && isFiniteNumber(src.weeklyPct) ? "ok" : "error");
+  const out = { ...src, status };
+  if (status === "ok") {
+    const sessionResetAt = resetAtIso(out.sessionResetAt);
+    const weeklyResetAt = resetAtIso(out.weeklyResetAt);
+    if (isFiniteNumber(out.sessionPct) && isFiniteNumber(out.weeklyPct) && sessionResetAt && weeklyResetAt) {
+      out.sessionResetAt = sessionResetAt;
+      out.weeklyResetAt = weeklyResetAt;
+      out.lastOkAt = now;
+      return out;
+    }
+    status = "error";
+    out.status = status;
+  }
+  if (TERMINAL_STATUSES.has(status)) {
+    out.sessionPct = null;
+    out.weeklyPct = null;
+    out.sessionResetAt = null;
+    out.weeklyResetAt = null;
+    delete out.lastOkAt;
+    return out;
+  }
+  const p = normalizeSample(prev);
+  if (p && p.usable) {
+    out.sessionPct = p.sessionPct;
+    out.weeklyPct = p.weeklyPct;
+    out.sessionResetAt = resetAtIso(p.sessionResetAt);
+    out.weeklyResetAt = resetAtIso(p.weeklyResetAt);
+  } else {
+    out.sessionPct = null;
+    out.weeklyPct = null;
+    out.sessionResetAt = null;
+    out.weeklyResetAt = null;
+  }
+  const lastOkAt = lastOkAtOf(prev);
+  if (lastOkAt !== null) out.lastOkAt = lastOkAt;
+  else delete out.lastOkAt;
+  return out;
+}
+
+/**
+ * 记录一条配额采样（刷新流程调用，含降级/失败态）。
+ * 先用上一条样本作基线合并状态（超时/失败保留上次数值与重置时间，终止态清空），再落盘。
+ * 去重：与最后一条采样同日、status / 两百分比 / 两重置时间全部相同 → 跳过
+ * （重置窗口换了但数值碰巧相同也不能吞）。
  * 原子写：tmp + rename，避免进程中断写坏文件。
+ * @returns 合并后的结果（给缓存/RPC 用，与落盘样本的 status、百分比一致）。
  */
 function recordSample(data) {
   const now = Date.now();
   const bj = new Date(now + 8 * 3600 * 1000);
   const bjDate = bj.toISOString().slice(0, 10); // 北京日期 YYYY-MM-DD
+  const samples = loadHistory();
+  const lastNorm = normalizeSample(samples[samples.length - 1]);
+  const resolved = reconcileQuota(data, lastNorm, now);
   const sample = {
     t: now,
     date: bjDate,
     week: new Date(weekStartMs(now)).toISOString().slice(0, 10), // 周窗口 UTC 周一日期
-    sessionPct: data.sessionPct,
-    weeklyPct: data.weeklyPct,
-    sessionReqs: data.sessionReqs ?? null,
-    weeklyReqs: data.weeklyReqs ?? null,
+    sessionPct: resolved.sessionPct,
+    weeklyPct: resolved.weeklyPct,
+    sessionReqs: resolved.sessionReqs ?? null,
+    weeklyReqs: resolved.weeklyReqs ?? null,
+    status: resolved.status,
+    sessionResetAt: resolved.sessionResetAt ?? null,
+    weeklyResetAt: resolved.weeklyResetAt ?? null,
   };
+  if (isFiniteNumber(resolved.lastOkAt)) sample.lastOkAt = resolved.lastOkAt;
   try {
-    const samples = loadHistory();
-    const last = samples[samples.length - 1];
+    const lastSessionResetAt = lastNorm ? resetAtIso(lastNorm.sessionResetAt) : null;
+    const lastWeeklyResetAt = lastNorm ? resetAtIso(lastNorm.weeklyResetAt) : null;
     if (
-      last &&
-      last.date === bjDate &&
-      last.weeklyPct === sample.weeklyPct &&
-      last.sessionPct === sample.sessionPct
+      lastNorm &&
+      lastNorm.date === bjDate &&
+      lastNorm.weeklyPct === sample.weeklyPct &&
+      lastNorm.sessionPct === sample.sessionPct &&
+      lastNorm.status === sample.status &&
+      lastSessionResetAt === sample.sessionResetAt &&
+      lastWeeklyResetAt === sample.weeklyResetAt
     ) {
-      return; // 同日同值，无新信息
+      // 同日同值同状态不写新样本；ok 的 lastOkAt 对齐到落盘样本，缓存/历史保持一致
+      if (sample.status === "ok") {
+        const persistedOkAt = isFiniteNumber(lastNorm.lastOkAt) ? lastNorm.lastOkAt : lastNorm.t;
+        if (isFiniteNumber(persistedOkAt)) resolved.lastOkAt = persistedOkAt;
+      }
+      return resolved; // 同日同值同状态，无新信息
     }
     samples.push(sample);
     if (samples.length > HISTORY_MAX_SAMPLES) {
@@ -88,6 +231,7 @@ function recordSample(data) {
     // 落盘失败不影响主流程（侧边栏配额照常展示），只记日志
     console.error(`[oq:warn] 历史快照落盘失败: ${e instanceof Error ? e.message : String(e)}`);
   }
+  return resolved;
 }
 
 /**
@@ -154,153 +298,159 @@ function loadApiKey() {
   return null;
 }
 
-/** usage 0-1 比例 → 百分比数字（5.4 表示 5.4%）；非法值返回 null。 */
-function toPct(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return null;
-  return Math.round(n * 1000) / 10;
-}
-
-/**
- * 读登录 cookie：环境变量优先，其次 DSH_HOME/.credentials.yaml。
- * ⚠️ 值里含 "; "（形如 `aid=…; __Secure-session=…`），正则必须吃到行尾，
- *    不能用 `[^\s]+` —— 那会在第一个空格处截断，只剩前半段。
- */
-function loadCookie() {
-  if (process.env.OLLAMA_COOKIE) return process.env.OLLAMA_COOKIE;
-  try {
-    const credsPath = join(dataDir(), ".credentials.yaml");
-    const text = readFileSync(credsPath, "utf8");
-    const m = text.match(/^\s*OLLAMA_COOKIE:\s*["']?(.+?)["']?\s*$/m);
-    if (m) {
-      const raw = m[1];
-      // ⚠️ 凭据里可能只存了**纯值**（缺 `__Secure-session=` 字段名）——
-      //    服务端按 Cookie 头解析，缺字段名会 303 跳 /signin，
-      //    现象和「cookie 过期」一模一样（2026-11-16 因此误判过一轮）。
-      //    另注：`__Secure-session` 的值本身是 age 格式密文串
-      //    （`YWdlLWVuY3J5cHRpb24…` ⇒ "age-encryption.org/v1"），
-      //    **那是正常形态，不是被额外加密过**，别往解密方向查。
-      if (/^(__Secure-session=|aid=)/.test(raw) || raw.includes("; ")) return raw;
-      return `__Secure-session=${raw}`;
-    }
-  } catch {
-    /* 文件不存在或不可读：返回 null，由调用方告警 */
-  }
-  return null;
-}
-
-/**
- * 从 ollama.com/settings 页面读配额。
- *
- * 2026-10-07 起 /api/usage 下线了百分比字段，**网页端是唯一还能拿到真实百分比的通道**
- * （需登录 cookie）。页面是纯 SSR HTML，数据直接写在标签里，**无需执行 JS**：
- *
- *   <span class="text-sm "> 2.2% used </span>
- *   <div ... aria-label="Session usage 2.2% used" style="width: 2.2%;">
- *     <button data-usage-segment data-model="deepseek-v4.1-flash" data-requests="93">
- *   <div ... data-time="2026-10-08T14:00:00Z"> Resets in 23 minutes.
- *
- * 返回 null = cookie 已失效：**跳登录页时 HTTP 仍是 200**，所以判据只能是
- * "页面里读不到 % used"，不能只看状态码。
- */
-async function fetchFromPage(cookie) {
-  const res = await fetch(SETTINGS_URL, {
-    headers: {
-      Cookie: cookie,
-      "User-Agent":
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Safari/537.36",
-    },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!res.ok) throw new Error(`ollama settings HTTP ${res.status}`);
-  const html = await res.text();
-
-  const pctOf = (label) => {
-    const m = html.match(new RegExp(`${label}\\s+usage\\s+([0-9.]+)%\\s+used`, "i"));
-    return m ? Number(m[1]) : null;
-  };
-  const sessionPct = pctOf("Session");
-  const weeklyPct = pctOf("Weekly");
-  if (sessionPct === null && weeklyPct === null) return null; // cookie 失效或页面改版
-
-  // 两个用量块的切片：页面上「会话」在前、「每周」在后。
-  const cut = html.search(/Weekly\s+usage/i);
-  const sessionHtml = cut > 0 ? html.slice(0, cut) : html;
-  const weeklyHtml = cut > 0 ? html.slice(cut) : "";
-
-  /** 各模型请求数汇总（页面 data-usage-segment 的 data-requests）。 */
-  const reqsOf = (chunk) => {
-    let total = 0;
-    let found = false;
-    for (const m of chunk.matchAll(/data-model="[^"]*"\s+data-requests="(\d+)"/g)) {
-      total += Number(m[1]);
-      found = true;
-    }
-    return found ? total : null;
-  };
-
-  /** 页面给出的下次重置时刻（权威值，比自己算锚点可靠）。 */
-  const resetOf = (chunk) => {
-    const m = chunk.match(/data-time="([^"]+)"\s*>\s*Resets in/i);
-    return m ? m[1] : null;
-  };
-
+/** 构造失败结果（不包含任何凭据）。 */
+function failureResult(status, degraded) {
   return {
-    sessionPct,
-    weeklyPct,
-    sessionReqs: reqsOf(sessionHtml),
-    weeklyReqs: reqsOf(weeklyHtml),
-    sessionResetAt: resetOf(sessionHtml),
-    weeklyResetAt: resetOf(weeklyHtml),
-    fetchedAt: new Date().toISOString(),
-  };
-}
-
-/** 回落通道：/api/usage 只剩请求计数，百分比如实记 null，不假装有值。 */
-async function fetchFromApi(apiKey) {
-  const res = await fetch(USAGE_URL, {
-    headers: { Authorization: `Bearer ${apiKey}` },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!res.ok) throw new Error(`ollama usage API HTTP ${res.status}`);
-  const data = await res.json();
-  const totals = data?.totals || {};
-  return {
-    sessionPct: null, // 官方已下线
+    status,
+    degraded,
+    sessionPct: null,
     weeklyPct: null,
+    sessionResetAt: null,
+    weeklyResetAt: null,
     sessionReqs: null,
-    weeklyReqs: Number.isFinite(totals.request_count) ? totals.request_count : null,
+    weeklyReqs: null,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+const errorMessage = (e) => (e instanceof Error ? e.message : String(e ?? ""));
+
+/**
+ * GET /api/balance：百分比与重置时间的唯一来源。
+ * 官方契约：Authorization: Bearer OLLAMA_API_KEY，无查询参数；
+ * legacy included.session / included.weekly 各含 remaining_percent(0..100) 与 resets_at(UTC ISO)。
+ * 已用 = round((100 - remaining) * 10) / 10（保留一位小数）。
+ */
+async function fetchBalance(apiKey) {
+  if (!apiKey) return failureResult("auth_invalid", "缺少 OLLAMA_API_KEY（环境变量或凭据文件）");
+  let res;
+  try {
+    res = await fetch(BALANCE_URL, {
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+  } catch (e) {
+    const status = classifyFetchError(e);
+    return failureResult(
+      status,
+      status === "timeout" ? "balance 请求超时（15s）" : `balance 请求失败：${errorMessage(e)}`,
+    );
+  }
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      return failureResult("auth_invalid", `API Key 不可用（HTTP ${res.status}）`);
+    }
+    if (res.status === 429) {
+      let retry = "";
+      try {
+        const ra = res.headers?.get?.("retry-after");
+        if (ra) retry = `，Retry-After: ${String(ra).trim()}s`;
+      } catch {
+        /* headers 不可读就不带 */
+      }
+      return failureResult("error", `balance 被限流（HTTP 429${retry}）`);
+    }
+    return failureResult("error", `balance HTTP ${res.status}`);
+  }
+
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    if (classifyFetchError(e) === "timeout") return failureResult("timeout", "balance 响应读取超时");
+    return failureResult("error", "balance 响应不是合法 JSON");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return failureResult("error", "balance 响应字段非法（不是对象）");
+  }
+  const included = data.included;
+  if (!included || typeof included !== "object" || Array.isArray(included)) {
+    return failureResult("error", "balance 响应字段非法（缺少 included）");
+  }
+
+  const hasSession = Object.prototype.hasOwnProperty.call(included, "session");
+  const hasWeekly = Object.prototype.hasOwnProperty.call(included, "weekly");
+  if (!hasSession && !hasWeekly) {
+    if (Object.keys(included).length > 0) {
+      return failureResult("unsupported_plan", "当前套餐不支持 legacy session/weekly 配额（included 无这两个窗口）");
+    }
+    return failureResult("error", "balance 响应字段非法（included 为空）");
+  }
+  if (!hasSession || !hasWeekly) {
+    return failureResult("error", "balance 响应字段非法（只返回了单个窗口）");
+  }
+
+  const parseWindow = (win) => {
+    if (!win || typeof win !== "object" || Array.isArray(win)) return null;
+    const remaining = win.remaining_percent;
+    if (!isFiniteNumber(remaining) || remaining < 0 || remaining > 100) return null;
+    const resetAt = resetAtIso(win.resets_at);
+    if (!resetAt) return null;
+    return { used: Math.round((100 - remaining) * 10) / 10, resetAt };
+  };
+  const session = parseWindow(included.session);
+  const weekly = parseWindow(included.weekly);
+  if (!session || !weekly) {
+    return failureResult("error", "balance 响应字段非法（remaining_percent 或 resets_at 无效）");
+  }
+  return {
+    status: "ok",
+    sessionPct: session.used,
+    weeklyPct: weekly.used,
+    sessionResetAt: session.resetAt,
+    weeklyResetAt: weekly.resetAt,
+    sessionReqs: null,
+    weeklyReqs: null,
     fetchedAt: new Date().toISOString(),
   };
 }
 
 /**
- * 取配额：**页面（cookie）优先**，失败回落 API（只有请求计数，属降级态）。
- * 页面通道能拿到真实百分比 + 页面权威的重置时间。
+ * best-effort 请求计数：/api/usage 只剩 totals.request_count 等计数。
+ * 永远不抛错——拿到计数就补 weeklyReqs（session 维度没有），拿不到/失败返回 null，
+ * 绝不能让 balance=ok 因此降级。
  */
-async function fetchQuota(apiKey, cookie) {
-  if (cookie) {
-    try {
-      const page = await fetchFromPage(cookie);
-      if (page) return page;
-      throw new Error("cookie 可能已失效（页面里读不到用量百分比）");
-    } catch (e) {
-      if (!apiKey) throw e; // 没有回落通道，如实抛错
-      const api = await fetchFromApi(apiKey);
-      return {
-        ...api,
-        degraded: `页面通道失败：${e instanceof Error ? e.message : String(e)}`,
-      };
-    }
+async function fetchUsageReqs(apiKey) {
+  if (!apiKey) return { sessionReqs: null, weeklyReqs: null };
+  try {
+    const res = await fetch(USAGE_URL, {
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) return { sessionReqs: null, weeklyReqs: null };
+    const data = await res.json();
+    const count = data?.totals?.request_count;
+    return { sessionReqs: null, weeklyReqs: isFiniteNumber(count) ? count : null };
+  } catch {
+    return { sessionReqs: null, weeklyReqs: null };
   }
-  if (apiKey) return await fetchFromApi(apiKey);
-  throw new Error("既没有 OLLAMA_COOKIE 也没有 OLLAMA_API_KEY");
 }
 
 /**
- * 计算配额重置时间（Ollama 官方确认：重置对所有人同时发生，可精确计算）。
- *  - 会话：每 5 小时（18000s）滚动窗口，锚点对齐 Unix epoch（UTC 整 5 小时边界）
- *  - 每周：每 7 天（604800s）滚动窗口，锚点 1970-01-05 00:00 UTC（周一）→ 每周一 00:00 UTC 重置
+ * 取配额：/api/balance 给百分比与权威 resets_at，/api/usage 并行补请求计数。
+ * 缺 Key → auth_invalid 明确返回（不再静默回旧缓存）；各类失败带 status/degraded 返回，
+ * 由 reconcileQuota 决定保留基线还是清空。
+ */
+async function fetchQuota(apiKey) {
+  if (!apiKey) return failureResult("auth_invalid", "缺少 OLLAMA_API_KEY（环境变量或凭据文件）");
+  const [balanceRes, usageRes] = await Promise.allSettled([fetchBalance(apiKey), fetchUsageReqs(apiKey)]);
+  const balance =
+    balanceRes.status === "fulfilled"
+      ? balanceRes.value
+      : failureResult(
+          errorStatus(balanceRes.reason),
+          balanceRes.reason instanceof Error ? balanceRes.reason.message : String(balanceRes.reason ?? ""),
+        );
+  const usage = usageRes.status === "fulfilled" ? usageRes.value : { sessionReqs: null, weeklyReqs: null };
+  return { ...balance, sessionReqs: usage.sessionReqs ?? null, weeklyReqs: usage.weeklyReqs ?? null };
+}
+
+/**
+ * 旧样本兜底：仅当样本没有有效 sessionResetAt/weeklyResetAt 时，RPC 才用这里自算重置时间。
+ * 权威值来自 /api/balance 的 resets_at；不要拿这里的会话锚点当真实窗口边界
+ * （会话窗口并不保证对齐 UTC 整 5 小时）。
+ *  - 兜底会话：每 5 小时（18000s），锚点 Unix epoch
+ *  - 兜底每周：每 7 天（604800s），锚点 1970-01-05 00:00 UTC（周一）
  * @returns 下次重置的剩余秒数与绝对时间（ISO）。
  */
 function resetInfo(now = Date.now()) {
@@ -332,11 +482,8 @@ export function apply(ctx) {
   };
 
   const apiKey = loadApiKey();
-  const cookie = loadCookie();
-  if (!cookie && !apiKey) {
-    log.warn("OLLAMA_COOKIE 与 OLLAMA_API_KEY 都没有（环境变量或 ~/.dsh/.credentials.yaml），配额展示将不可用");
-  } else if (!cookie) {
-    log.warn("OLLAMA_COOKIE 未找到 —— 只能走 /api/usage 计数通道，拿不到百分比");
+  if (!apiKey) {
+    log.warn("未找到 OLLAMA_API_KEY（环境变量或 ~/.dsh/.credentials.yaml），配额将标记为 API Key 不可用");
   }
 
   let cache = null; // { data, at }
@@ -346,27 +493,35 @@ export function apply(ctx) {
   /**
    * 刷新配额数据。
    * @param force 会话事件触发时 true：忽略缓存 TTL，但仍遵守 30 秒节流。
-   * @returns 最新数据（失败时返回旧缓存或 null）。
+   * @returns 最新数据（含明确的失败/终止状态；极端异常时才退回旧缓存或 null）。
    */
   async function refresh(force) {
-    if (!cookie && !apiKey) return cache?.data ?? null;
+    if (refreshing) return refreshing;
     const now = Date.now();
     if (!force && cache && now - cache.at < CACHE_TTL_MS) return cache.data;
     if (now - lastRefreshAt < REFRESH_COOLDOWN_MS) return cache?.data ?? null;
-    if (refreshing) return refreshing;
     lastRefreshAt = now;
     refreshing = (async () => {
+      let raw;
       try {
-        const data = await fetchQuota(apiKey, cookie);
+        raw = await fetchQuota(apiKey);
+      } catch (e) {
+        const msg = errorMessage(e);
+        // 抛错也要落一份带状态的样本（保留上一次可用数值），缓存/实时 RPC 用同一份
+        raw = { status: errorStatus(e), degraded: msg };
+      }
+      try {
+        const data = recordSample(raw);
         cache = { data, at: Date.now() };
-        log.info(
-          `配额已刷新：会话 ${data.sessionPct ?? "-"}% / 每周 ${data.weeklyPct ?? "-"}%` +
-            (data.degraded ? `  ⚠️ ${data.degraded}` : ""),
-        );
-        recordSample(data); // 真实查询成功 → 落盘快照
+        const line =
+          `配额已刷新${data.status === "ok" ? "" : ` [${data.status}]`}：会话 ${data.sessionPct ?? "-"}% / 每周 ${data.weeklyPct ?? "-"}%` +
+          ` · 重置 ${data.sessionResetAt ?? "-"} / ${data.weeklyResetAt ?? "-"}` +
+          (data.degraded ? ` · 原因：${data.degraded}` : "");
+        if (data.status === "ok") log.info(line);
+        else log.warn(line);
         return data;
       } catch (e) {
-        log.error(`配额刷新失败：${e instanceof Error ? e.message : String(e)}`);
+        log.error(`配额刷新结果处理失败：${errorMessage(e)}`);
         return cache?.data ?? null;
       } finally {
         refreshing = null;
@@ -384,18 +539,23 @@ export function apply(ctx) {
         case "quota": {
           const value = await refresh(payload?.force === true);
           if (!value) return { ok: true, value: null };
-          // 重置时间：**页面给的权威值优先**，拿不到才退回本地锚点自算。
-          // （2026-10-08 发现原锚点假设有误：页面给出的会话重置是 14:00 UTC，
-          //   而 50400 % 18000 = 14400 ≠ 0 —— 并不对齐「UTC 整 5 小时」。）
+          // 重置时间：样本里的 resets_at（权威值）优先；只有无有效重置字段的旧样本
+          // 才退回本地锚点自算。终止态不给重置时间，避免给空配额编出倒计时。
+          const terminal = TERMINAL_STATUSES.has(value.status);
+          const hasNumbers = isFiniteNumber(value.sessionPct) || isFiniteNumber(value.weeklyPct);
           const fb = resetInfo();
-          const sessionResetAt = value.sessionResetAt || fb.sessionResetAt;
-          const weeklyResetAt = value.weeklyResetAt || fb.weeklyResetAt;
-          const secsTo = (iso) => Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
+          const sessionResetAt = terminal
+            ? null
+            : (resetAtIso(value.sessionResetAt) ?? (hasNumbers ? fb.sessionResetAt : null));
+          const weeklyResetAt = terminal
+            ? null
+            : (resetAtIso(value.weeklyResetAt) ?? (hasNumbers ? fb.weeklyResetAt : null));
+          const secsTo = (iso) =>
+            iso == null ? null : Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
           return {
             ok: true,
             value: {
               ...value,
-              ...fb, // 保留其余字段（含 ResetInSec），避免前端取空
               sessionResetAt,
               weeklyResetAt,
               sessionResetInSec: secsTo(sessionResetAt),
@@ -437,3 +597,21 @@ export function apply(ctx) {
   });
   log.info("Ollama 配额插件已启动");
 }
+
+/** 测试/诊断出口（不改变插件对外行为）。 */
+export const __internals = {
+  classifyFetchError,
+  errorStatus,
+  resetAtIso,
+  normalizeSample,
+  reconcileQuota,
+  recordSample,
+  historyByDay,
+  loadHistory,
+  fetchBalance,
+  fetchUsageReqs,
+  fetchQuota,
+  resetInfo,
+  dataDir,
+  historyFile,
+};

@@ -74,6 +74,31 @@ window.__ModuleLoader__.load({
       return `${m}m`;
     }
 
+    // 只接受有效 ISO 重置时间；缺失/非法返回 null（不把 null 当成 1970 年算倒计时）。
+    function resetLabel(iso) {
+      if (typeof iso !== "string" || iso.trim() === "") return null;
+      const t = Date.parse(iso);
+      if (!Number.isFinite(t)) return null;
+      return fmtDuration((t - Date.now()) / 1000);
+    }
+
+    // 配额状态徽标：超时/失败时数值可能是上一次成功的；终止态（Key 不可用/套餐不支持/旧 cookie 失效）
+    // 没有可用数字，不能让人误当成正常配额。
+    function statusBadge(status) {
+      if (status === "timeout") return { text: "刷新超时", color: "#f5a524" };
+      if (status === "error") return { text: "刷新失败", color: "#f5a524" };
+      if (status === "auth_invalid") return { text: "API Key 不可用", color: "#e5484d" };
+      if (status === "unsupported_plan") return { text: "套餐不支持", color: "#e5484d" };
+      if (status === "cookie_invalid") return { text: "cookie 失效", color: "#e5484d" };
+      return null;
+    }
+
+    function railTitle(data) {
+      const badge = statusBadge(data?.status);
+      const pct = (v) => (v == null ? "—" : `${v}%`);
+      return `Ollama 会话 ${pct(data?.sessionPct)} / 每周 ${pct(data?.weeklyPct)}${badge ? ` · ${badge.text}` : ""}`;
+    }
+
     function QuotaView({ wide, rpc }) {
       const [data, setData] = React.useState(null);
       const [error, setError] = React.useState("");
@@ -146,12 +171,14 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const badge = statusBadge(data?.status);
+
       // 收起（rail）模式：只显示状态圆点（按每周用量着色）。
       if (!wide) {
         const dotColor = pctColor(data?.weeklyPct);
         return S.jsx("div", {
           style: { display: "flex", justifyContent: "center", padding: "6px 0" },
-          title: data ? `Ollama 会话 ${data.sessionPct}% / 每周 ${data.weeklyPct}%` : "Ollama 配额",
+          title: data ? railTitle(data) : "Ollama 配额",
           children: S.jsx("span", {
             style: { width: 8, height: 8, borderRadius: "50%", background: dotColor, display: "inline-block" },
           }),
@@ -171,7 +198,16 @@ window.__ModuleLoader__.load({
           S.jsxs("div", {
             style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 },
             children: [
-              S.jsx("span", { style: { fontSize: 11, fontWeight: 600, color: "var(--dsw-alias-label-tertiary)", letterSpacing: ".02em" }, children: "Ollama 配额" }),
+              S.jsxs("div", { style: { display: "flex", alignItems: "center", gap: 6, minWidth: 0 }, children: [
+                S.jsx("span", { style: { fontSize: 11, fontWeight: 600, color: "var(--dsw-alias-label-tertiary)", letterSpacing: ".02em", whiteSpace: "nowrap" }, children: "Ollama 配额" }),
+                badge
+                  ? S.jsx("span", {
+                      title: data?.degraded || "",
+                      style: { fontSize: 10, fontWeight: 600, color: badge.color, whiteSpace: "nowrap" },
+                      children: badge.text,
+                    })
+                  : null,
+              ] }),
               S.jsxs("div", { style: { display: "flex", alignItems: "center", gap: 4 }, children: [
                 S.jsx("button", {
                   type: "button",
@@ -212,12 +248,12 @@ window.__ModuleLoader__.load({
           S.jsx(Bar, {
             label: "会话",
             pct: data?.sessionPct ?? null,
-            reset: fmtDuration(data ? (new Date(data.sessionResetAt).getTime() - Date.now()) / 1000 : null),
+            reset: data ? resetLabel(data.sessionResetAt) : null,
           }),
           S.jsx(Bar, {
             label: "每周",
             pct: data?.weeklyPct ?? null,
-            reset: fmtDuration(data ? (new Date(data.weeklyResetAt).getTime() - Date.now()) / 1000 : null),
+            reset: data ? resetLabel(data.weeklyResetAt) : null,
           }),
           // 历史趋势表格（近 7 天，每天日终值 + 相对前一日增量 + 周请求数）
           histOpen
@@ -318,6 +354,7 @@ window.__ModuleLoader__.load({
 
     exports.apply = apply;
     exports.inject = inject;
+    exports.__internals = { statusBadge, railTitle, QuotaView };
     return module.exports;
   },
 });
